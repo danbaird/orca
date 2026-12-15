@@ -117,6 +117,17 @@ export const BotChatOpen = lazyZodSchema(() =>
   })
 )
 
+/** One of a bot's chats, by the id `orca bot chats` prints, closed; `force` closes it though an open item links it. */
+export const BotChatClose = lazyZodSchema(() =>
+  z.object({
+    botId: OptionalString,
+    bot: OptionalString,
+    callerSessionId: OptionalString,
+    chatId: requiredString('Missing chat id'),
+    force: OptionalBoolean
+  })
+)
+
 /** Every bot with what it is for; run from a bot's chat, that bot is marked as itself. */
 /** `allComputers`: the paired servers' bots too, after this host's own; `withoutChats`: no Chats
  *  line, so no bot's chats are read. */

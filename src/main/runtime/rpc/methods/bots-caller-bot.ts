@@ -1,4 +1,5 @@
 import type { Bot } from '../../../../shared/bot-types'
+import type { OrcaRuntimeService } from '../../orca-runtime'
 import { botOfSession } from '../../../bots/bot-session-tabs'
 import { InvalidArgumentError, type RpcContext } from '../core'
 
@@ -21,4 +22,18 @@ export function namedOrCallerBot(
     )
   }
   return { bot, caller, callerBot }
+}
+
+/** A bot by id or name (any case), read from the roster alone: no bot's waits or items are built. */
+export function botNamed(runtime: OrcaRuntimeService, selector: string): Bot {
+  runtime.bots.assertEnabled()
+  const bots = runtime.bots.list()
+  const key = selector.toLowerCase()
+  const bot =
+    bots.find((entry) => entry.id === selector) ??
+    bots.find((entry) => entry.name.toLowerCase() === key)
+  if (!bot) {
+    throw new InvalidArgumentError(`No bot named ${selector}`)
+  }
+  return bot
 }

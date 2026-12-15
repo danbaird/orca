@@ -147,6 +147,29 @@ export const BOT_HANDLERS: Record<string, CommandHandler> = {
         `${value.focused ? 'Opened and focused' : 'Opened'} ${value.title ? JSON.stringify(value.title) : value.chatId} in ${value.bot}'s tabs.`
     )
   },
+  'bot chats close': async ({ flags, client, json }) => {
+    const chatId = getOptionalStringFlag(flags, 'chat')
+    if (!chatId) {
+      throw new RuntimeClientError('invalid_argument', 'Missing <chat-id>')
+    }
+    const bot = getOptionalStringFlag(flags, 'bot')
+    const result = await callBots<{ bot: string; chatId: string; title: string | null }>(
+      client,
+      'bots.chats.close',
+      {
+        ...callerChat(),
+        ...(bot ? { bot } : {}),
+        chatId,
+        ...(flags.has('force') ? { force: true } : {})
+      }
+    )
+    printResult(
+      result,
+      json,
+      (value) =>
+        `Closed ${value.title ? JSON.stringify(value.title) : value.chatId} (${value.chatId}) in ${value.bot}'s chats.`
+    )
+  },
   'bot list': async ({ client, json }) => {
     const result = await client.call<{
       bots: BotRosterEntry[]

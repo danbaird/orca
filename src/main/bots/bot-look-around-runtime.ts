@@ -144,6 +144,9 @@ export function bindLookAroundToAutomations(
         })
         .catch((error: unknown) => console.warn('[bots] tidy-up tick failed', error))
     }
+    void import('./bot-chat-close')
+      .then(({ sweepQuietBotChatsIfDue }) => sweepQuietBotChatsIfDue(runtime))
+      .catch((error: unknown) => console.warn('[bots] quiet-chat sweep failed', error))
     // A usage-limit wait whose reset passed with no continue scheduled ends on this minute.
     void Promise.resolve()
       .then(() => runtime.botItems.usageLimitTick(Date.now()))

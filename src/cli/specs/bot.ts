@@ -76,6 +76,19 @@ export const BOT_COMMAND_SPECS: CommandSpec[] = [
     examples: ['orca bot chats open chat:orca_session_id:2f9e... --bot ranger --focus']
   },
   {
+    path: ['bot', 'chats', 'close'],
+    summary: "Close one of a bot's chats, by the id `orca bot chats` prints",
+    usage: 'orca bot chats close <chat-id> [--bot <name>] [--force] [--json]',
+    allowedFlags: [...GLOBAL_FLAGS, 'bot', 'chat', 'force'],
+    positionalArgs: ['chat'],
+    notes: [
+      ...BOT_NOTES,
+      'Stops the chat and removes its tab; its history stays. Never closes a Home Chat or the chat running the command. Refuses a chat linked to an open item unless --force is given.',
+      'Orca also closes a chat quiet for over 24 hours with no open item; the setting botsAutoCloseQuietChats: false turns that off.'
+    ],
+    examples: ['orca bot chats close chat:orca_session_id:2f9e... --bot ranger']
+  },
+  {
     path: ['bot', 'new-chat'],
     hidden: true,
     summary:

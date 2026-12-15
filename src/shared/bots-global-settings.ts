@@ -7,6 +7,8 @@ export type BotsGlobalSettings = {
    * The first-bot card's Skip turns this off too, so Enable bots is the one switch that brings them back.
    */
   botsEnabled?: boolean
+  /** Closes a non-Home bot chat quiet for over 24 hours with no open item linked; on unless false. */
+  botsAutoCloseQuietChats?: boolean
   /** New Home Chat starts without asking, once the owner ticked Don't ask again. */
   skipNewHomeChatConfirm?: boolean
   /** Remove access (Share dialog and People panel) removes without asking, once the owner ticked Don't ask again. */
