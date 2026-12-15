@@ -15,7 +15,8 @@ const mocks = vi.hoisted(() => ({
   workState: 'idle',
   closeSession: vi.fn(),
   dropMail: vi.fn(),
-  deleteWait: vi.fn()
+  deleteWait: vi.fn(),
+  claimed: false
 }))
 
 vi.mock('../runtime/rpc/methods/bots-chats', () => ({
@@ -54,6 +55,7 @@ vi.mock('../runtime/agent-session/lifecycle/structured-agent-session-close', () 
     return { stopped: admitted }
   }
 }))
+vi.mock('../../shared/automation-once', () => ({ onceClaimed: () => mocks.claimed }))
 vi.mock('./bot-wait-cancel', () => ({ deleteAutomationRecordingCancelledWait: mocks.deleteWait }))
 vi.mock('../runtime/rpc/methods/orchestration/messaging/bot-request-outcome', () => ({
   dropUnreadBotRequests: mocks.dropMail
@@ -128,6 +130,7 @@ function runtime(fake: Fake = {}) {
         })
       })
     },
+    listAutomationRuns: () => [],
     updateAutomation
   } as never
   return { rt, updateAutomation }
@@ -145,6 +148,7 @@ beforeEach(() => {
   mocks.workState = 'idle'
   mocks.closeSession.mockReset()
   mocks.dropMail.mockReset().mockResolvedValue(undefined)
+  mocks.claimed = false
   mocks.deleteWait.mockReset().mockResolvedValue({ removed: true, id: '' })
 })
 
@@ -222,6 +226,25 @@ describe('closeBotChat', () => {
     expect(mocks.deleteWait).toHaveBeenCalledWith(rt, 'auto-c3', undefined)
     expect(updateAutomation).toHaveBeenCalledTimes(1)
     expect(updateAutomation).toHaveBeenCalledWith('rec-c3', { enabled: false })
+  })
+
+  it('does not list a once-wait as cancelled when nothing was removed or a run already claimed it', async () => {
+    mocks.rows = [row('c3')]
+    mocks.tree = new Map([['c3', false]])
+    const { rt } = runtime({ waitChats: ['c3'] })
+    mocks.deleteWait.mockResolvedValue({ removed: false, id: 'auto-c3' })
+    expect(await closeBotChat(rt, BOT, 'c3', { ...ASK, force: true })).toMatchObject({
+      closed: true,
+      cancelledWaits: [],
+      failedWaits: ['auto-c3 in c3']
+    })
+    mocks.rows = [row('c3')]
+    mocks.claimed = true
+    mocks.deleteWait.mockResolvedValue({ removed: true, id: 'auto-c3' })
+    expect(await closeBotChat(rt, BOT, 'c3', { ...ASK, force: true })).toMatchObject({
+      cancelledWaits: [],
+      failedWaits: ['auto-c3 in c3']
+    })
   })
 
   it('a failure stopping an automation leaves the close a success and lists what failed', async () => {
@@ -327,6 +350,24 @@ describe('sweepQuietBotChatsIfDue', () => {
       await sweepQuietBotChatsIfDue(rt, NOW)
       await sweepQuietBotChatsIfDue(rt, NOW + SWEEP_EVERY_MS)
       expect(mocks.closeSession).not.toHaveBeenCalled()
+    }
+  })
+
+  it('judges the recheck by the current time, not the time the sweep began', async () => {
+    const start = NOW + 5 * DAY
+    vi.useFakeTimers()
+    vi.setSystemTime(start + 60 * MIN)
+    try {
+      mocks.rows = [row('q', { lastActivityAt: start - DAY - MIN })]
+      // Quiet only an hour after the sweep began: a clock frozen at `start` would skip it.
+      mocks.laterRows = [row('q', { lastActivityAt: start - DAY + 30 * MIN })]
+      mocks.tree = new Map([['q', false]])
+      const { rt } = runtime({ setting: true })
+      await sweepQuietBotChatsIfDue(rt, start)
+      await sweepQuietBotChatsIfDue(rt, start + SWEEP_EVERY_MS)
+      expect(mocks.closeSession).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
     }
   })
 

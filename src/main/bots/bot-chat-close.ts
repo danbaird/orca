@@ -22,6 +22,7 @@ import type { OrcaRuntimeService } from '../runtime/orca-runtime'
 import { readBotChats } from '../runtime/rpc/methods/bots-chats'
 import { closeReplacedBotChat } from './bot-chat-replacement'
 import { deleteAutomationRecordingCancelledWait } from './bot-wait-cancel'
+import { onceClaimed } from '../../shared/automation-once'
 
 /** Per bot per sweep: closes, and attempts (a close tried, whether or not it went through). */
 export const SWEEP_CLOSES_PER_BOT = 50
@@ -161,8 +162,15 @@ async function closeChatNow(
   for (const wait of waits) {
     try {
       if (wait.once) {
-        await deleteAutomationRecordingCancelledWait(runtime, wait.id, undefined)
-        cancelledWaits.push(wait.name)
+        // A run that already claimed the wait ends it by itself; that is not a cancel.
+        const claimed = onceClaimed(runtime.listAutomationRuns(wait.id))
+        const { removed } = await deleteAutomationRecordingCancelledWait(
+          runtime,
+          wait.id,
+          undefined
+        )
+        const list = removed && !claimed ? cancelledWaits : failedWaits
+        list.push(wait.name)
       } else {
         await runtime.updateAutomation(wait.id, { enabled: false })
         disabledWaits.push(wait.name)
