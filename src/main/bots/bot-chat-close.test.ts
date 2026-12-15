@@ -6,10 +6,18 @@ const NOW = 1_000 * DAY
 
 const mocks = vi.hoisted(() => ({
   rows: new Array<unknown>(),
-  closeReplacedBotChat: vi.fn()
+  closeReplacedBotChat: vi.fn(),
+  workingChats: new Array<string>()
 }))
 
 vi.mock('../runtime/rpc/methods/bots-chats', () => ({ readBotChats: async () => mocks.rows }))
+vi.mock('./bot-chat-tree-host', () => ({
+  readSharedBotChatTreeParts: async () => ({
+    tree: {
+      chats: mocks.workingChats.map((chatId) => ({ chatId, live: 'idle', runningTotal: 1 }))
+    }
+  })
+}))
 vi.mock('./bot-chat-replacement', () => ({ closeReplacedBotChat: mocks.closeReplacedBotChat }))
 
 const { closeBotChat, sweepQuietBotChats } = await import('./bot-chat-close')
@@ -28,10 +36,18 @@ function row(id: string, over: Partial<BotChatRow> = {}): BotChatRow {
   }
 }
 
-function runtime(openItemChats: string[]) {
+function runtime(openItemChats: string[], waitChats: string[] = []) {
   // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: fake runtime with only the members the close path reads
   return {
     bots: { list: () => [BOT] },
+    requireStore: () => ({
+      listAutomations: () =>
+        waitChats.map((chat) => ({
+          name: `wait in ${chat}`,
+          enabled: true,
+          bot: { botId: 'bot-1', runsIn: 'chat', chat: { sessionId: chat } }
+        }))
+    }),
     botItems: {
       store: () => ({
         list: async (q: { chatIds: string[] }) => ({
@@ -48,6 +64,7 @@ const BOT = { id: 'bot-1', folderWorkspaceId: 'w', chatSessionId: 'home', shares
 describe('bot chat close', () => {
   beforeEach(() => {
     mocks.closeReplacedBotChat.mockReset().mockResolvedValue({ stopped: true })
+    mocks.workingChats = []
   })
 
   it('refuses a Home chat, even with force', async () => {
@@ -75,19 +92,57 @@ describe('bot chat close', () => {
     expect(mocks.closeReplacedBotChat).toHaveBeenCalledTimes(1)
   })
 
+  it('refuses a chat owning an active wait, naming it, unless forced', async () => {
+    mocks.rows = [row('c3')]
+    const refused = await closeBotChat(runtime([], ['c3']), BOT, 'c3', {
+      callerSessionId: null,
+      force: false
+    })
+    expect(refused).toEqual({
+      closed: false,
+      chatId: 'c3',
+      refusal: 'active-wait',
+      waits: ['wait in c3']
+    })
+    const forced = await closeBotChat(runtime([], ['c3']), BOT, 'c3', {
+      callerSessionId: null,
+      force: true
+    })
+    expect(forced).toMatchObject({ closed: true, cancelledWaits: ['wait in c3'] })
+  })
+
+  it('refuses a chat with a live worker unless forced', async () => {
+    mocks.rows = [row('c4')]
+    mocks.workingChats = ['c4']
+    const refused = await closeBotChat(runtime([]), BOT, 'c4', {
+      callerSessionId: null,
+      force: false
+    })
+    expect(refused).toEqual({ closed: false, chatId: 'c4', refusal: 'live-worker' })
+  })
+
   it('closes a chat with no open item', async () => {
     mocks.rows = [row('c2')]
     const result = await closeBotChat(runtime([]), BOT, 'c2', {
       callerSessionId: null,
       force: false
     })
-    expect(result).toEqual({ closed: true, chatId: 'c2', title: 'c2' })
+    expect(result).toEqual({ closed: true, chatId: 'c2', title: 'c2', cancelledWaits: [] })
   })
 })
 
 describe('quiet chat sweep', () => {
   beforeEach(() => {
     mocks.closeReplacedBotChat.mockReset().mockResolvedValue({ stopped: true })
+    mocks.workingChats = []
+  })
+
+  it('leaves open a quiet chat that owns an active wait or has a live worker', async () => {
+    mocks.rows = [row('waiting'), row('working'), row('idle')]
+    mocks.workingChats = ['working']
+    const closed = await sweepQuietBotChats(runtime([], ['waiting']), NOW)
+    expect(closed).toBe(1)
+    expect(mocks.closeReplacedBotChat.mock.calls.map((call) => call[1])).toEqual(['idle'])
   })
 
   it('closes only quiet, unlinked, non-Home chats', async () => {

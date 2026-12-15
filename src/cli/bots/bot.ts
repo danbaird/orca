@@ -153,22 +153,22 @@ export const BOT_HANDLERS: Record<string, CommandHandler> = {
       throw new RuntimeClientError('invalid_argument', 'Missing <chat-id>')
     }
     const bot = getOptionalStringFlag(flags, 'bot')
-    const result = await callBots<{ bot: string; chatId: string; title: string | null }>(
-      client,
-      'bots.chats.close',
-      {
-        ...callerChat(),
-        ...(bot ? { bot } : {}),
-        chatId,
-        ...(flags.has('force') ? { force: true } : {})
-      }
-    )
-    printResult(
-      result,
-      json,
-      (value) =>
-        `Closed ${value.title ? JSON.stringify(value.title) : value.chatId} (${value.chatId}) in ${value.bot}'s chats.`
-    )
+    const result = await callBots<{
+      bot: string
+      chatId: string
+      title: string | null
+      cancelledWaits: string[]
+    }>(client, 'bots.chats.close', {
+      ...callerChat(),
+      ...(bot ? { bot } : {}),
+      chatId,
+      ...(flags.has('force') ? { force: true } : {})
+    })
+    printResult(result, json, (value) => {
+      const cancelled =
+        value.cancelledWaits.length > 0 ? ` Cancelled: ${value.cancelledWaits.join(', ')}.` : ''
+      return `Closed ${value.title ? JSON.stringify(value.title) : value.chatId} (${value.chatId}) in ${value.bot}'s chats.${cancelled}`
+    })
   },
   'bot list': async ({ client, json }) => {
     const result = await client.call<{

@@ -3,10 +3,17 @@
 import { BOT_ITEM_OPEN_STATUSES } from '../../shared/bots/bot-items'
 import {
   botChatCloseRefusal,
+  NO_BOT_CHAT_HOLDS,
+  type BotChatHolds,
   isQuietBotChat,
   type BotChatCloseRefusal
 } from '../../shared/bots/bot-chat-quiet-close'
+import { isOrcaSessionId } from '../../shared/agent-session/identity/orca-session-address'
+import { chatIsGoing } from '../../shared/bots/bot-chat-tree'
 import type { Bot } from '../../shared/bot-types'
+import { createCanonicalOrcaSessionResolver } from '../runtime/orchestration/addressing/session-lineage/canonical-orca-session-id'
+import { readAgentSessionRecordStore } from '../runtime/orchestration/addressing/session-lineage/structured-session-lineage'
+import { readSharedBotChatTreeParts } from './bot-chat-tree-host'
 import type { OrcaRuntimeService } from '../runtime/orca-runtime'
 import { readBotChats } from '../runtime/rpc/methods/bots-chats'
 import { closeReplacedBotChat } from './bot-chat-replacement'
@@ -29,9 +36,59 @@ async function chatHasOpenItem(
   return page.items.length > 0
 }
 
+/** The enabled waits and automations that run in this chat; closing the chat cancels them. */
+function waitsInChat(runtime: OrcaRuntimeService, botId: string, chatId: string): string[] {
+  const records = readAgentSessionRecordStore()
+  const root = (id: string): string =>
+    records && isOrcaSessionId(id) ? createCanonicalOrcaSessionResolver(records)(id) : id
+  return (runtime.requireStore().listAutomations?.() ?? [])
+    .filter(
+      (automation) =>
+        automation.enabled &&
+        automation.bot?.botId === botId &&
+        automation.bot.runsIn === 'chat' &&
+        automation.bot.chat !== undefined &&
+        root(automation.bot.chat.sessionId) === chatId
+    )
+    .map((automation) => automation.name)
+}
+
+/** Whether a worker still runs in the chat; an unreadable tree counts as running. */
+async function chatHasLiveWorker(
+  runtime: OrcaRuntimeService,
+  botId: string,
+  chatId: string
+): Promise<boolean> {
+  try {
+    const { tree } = await readSharedBotChatTreeParts(runtime, { botId })
+    const chat = tree?.chats.find((entry) => entry.chatId === chatId)
+    return chat !== undefined && chatIsGoing(chat)
+  } catch {
+    return true
+  }
+}
+
+async function readChatHolds(
+  runtime: OrcaRuntimeService,
+  botId: string,
+  chatId: string
+): Promise<BotChatHolds> {
+  return {
+    openItem: await chatHasOpenItem(runtime, botId, chatId),
+    liveWorker: await chatHasLiveWorker(runtime, botId, chatId),
+    waits: waitsInChat(runtime, botId, chatId)
+  }
+}
+
 export type BotChatCloseResult =
-  | { closed: true; chatId: string; title: string | null }
-  | { closed: false; chatId: string; refusal: BotChatCloseRefusal | 'not-found' | 'stop-failed' }
+  | { closed: true; chatId: string; title: string | null; cancelledWaits: readonly string[] }
+  | {
+      closed: false
+      chatId: string
+      refusal: BotChatCloseRefusal | 'not-found' | 'stop-failed'
+      /** What closing would cancel: the waits and automations that run in the chat. */
+      waits?: readonly string[]
+    }
 
 /** Closes one of a bot's chats by the id `orca bot chats` prints. */
 export async function closeBotChat(
@@ -45,21 +102,23 @@ export async function closeBotChat(
   if (!row) {
     return { closed: false, chatId, refusal: 'not-found' }
   }
-  const refusal = botChatCloseRefusal(
-    row,
-    row.home || row.self || row.closed ? false : await chatHasOpenItem(runtime, bot.id, chatId),
-    options.force
-  )
+  const holds =
+    row.home || row.self || row.closed
+      ? NO_BOT_CHAT_HOLDS
+      : options.force
+        ? { ...NO_BOT_CHAT_HOLDS, waits: waitsInChat(runtime, bot.id, chatId) }
+        : await readChatHolds(runtime, bot.id, chatId)
+  const refusal = botChatCloseRefusal(row, holds, options.force)
   if (refusal) {
-    return { closed: false, chatId, refusal }
+    return { closed: false, chatId, refusal, ...(holds.waits.length ? { waits: holds.waits } : {}) }
   }
   const outcome = await closeReplacedBotChat(runtime, chatId)
   return outcome.stopped
-    ? { closed: true, chatId, title: row.title }
+    ? { closed: true, chatId, title: row.title, cancelledWaits: holds.waits }
     : { closed: false, chatId, refusal: 'stop-failed' }
 }
 
-/** Closes each enabled bot's quiet chats with no open item. Returns how many it closed. */
+/** Closes each enabled bot's quiet chats with no open item, live worker, wait or automation. Returns how many it closed. */
 export async function sweepQuietBotChats(
   runtime: OrcaRuntimeService,
   now: number

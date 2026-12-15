@@ -27,13 +27,20 @@ export const BOT_CHATS_CLOSE_METHOD = defineMethod({
       force: params.force === true
     })
     if (!result.closed) {
-      throw new InvalidArgumentError(botChatCloseRefusalText(bot.name, chatId, result.refusal))
+      throw new InvalidArgumentError(
+        botChatCloseRefusalText(bot.name, chatId, result.refusal, result.waits ?? [])
+      )
     }
-    return { bot: bot.name, chatId, title: result.title }
+    return { bot: bot.name, chatId, title: result.title, cancelledWaits: result.cancelledWaits }
   }
 })
 
-function botChatCloseRefusalText(bot: string, chatId: string, refusal: string): string {
+function botChatCloseRefusalText(
+  bot: string,
+  chatId: string,
+  refusal: string,
+  waits: readonly string[]
+): string {
   switch (refusal) {
     case 'home':
       return `${chatId} is ${bot}'s Home Chat; Orca never closes it.`
@@ -43,6 +50,10 @@ function botChatCloseRefusalText(bot: string, chatId: string, refusal: string): 
       return `${chatId} is already closed.`
     case 'open-item':
       return `${chatId} is linked to an open item. Finish or cancel the item, or pass --force.`
+    case 'live-worker':
+      return `${chatId} still has a worker running. Let it finish, or pass --force.`
+    case 'active-wait':
+      return `${chatId} owns ${waits.length} active wait or automation(s): ${waits.join(', ')}. Closing the chat would cancel them. Finish them, or pass --force.`
     case 'stop-failed':
       return `${chatId} could not be stopped, so it stays open.`
     default:
