@@ -31,7 +31,7 @@ export const BOT_CHATS_CLOSE_METHOD = defineMethod({
         botChatCloseRefusalText(bot.name, chatId, result.refusal, result.waits ?? [])
       )
     }
-    return { bot: bot.name, chatId, title: result.title, cancelledWaits: result.cancelledWaits }
+    return { bot: bot.name, chatId, title: result.title, disabledWaits: result.disabledWaits }
   }
 })
 
@@ -53,7 +53,9 @@ function botChatCloseRefusalText(
     case 'live-worker':
       return `${chatId} still has a worker running. Let it finish, or pass --force.`
     case 'active-wait':
-      return `${chatId} owns ${waits.length} active wait or automation(s): ${waits.join(', ')}. Closing the chat would cancel them. Finish them, or pass --force.`
+      return `${chatId} owns ${waits.length} active wait or automation(s): ${waits.join(', ')}. They would fail once the chat is closed. Finish them, or pass --force to close it and turn them off.`
+    case 'woke':
+      return `${chatId} started working again, so it stays open.`
     case 'stop-failed':
       return `${chatId} could not be stopped, so it stays open.`
     default:

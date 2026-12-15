@@ -72,6 +72,19 @@ export function BotsSettingsPane({
             }
           />
         ) : null}
+        {enabled ? (
+          <SettingsSwitchRow
+            label={t('settings.bots.autoCloseQuietChats', 'Close quiet chats')}
+            description={t(
+              'settings.bots.autoCloseQuietChatsDescription',
+              'Close a bot chat after a day of quiet when no item, worker, wait or automation depends on it. Never a Home Chat.'
+            )}
+            checked={settings.botsAutoCloseQuietChats === true}
+            onChange={() =>
+              updateSettings({ botsAutoCloseQuietChats: settings.botsAutoCloseQuietChats !== true })
+            }
+          />
+        ) : null}
         {enabled && sharingOffered ? (
           <SettingsSwitchRow
             label={t('settings.bots.askRemoveAccess', 'Ask before removing access')}

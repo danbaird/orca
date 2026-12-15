@@ -2063,7 +2063,9 @@
       "soulEmpty": "No instructions yet. Double-click or select Edit to write.",
       "teamDisabled": "Bots are turned off by your team.",
       "askRemoveAccess": "Ask before removing access",
-      "askRemoveAccessDescription": "Confirm before someone you shared a bot with loses access."
+      "askRemoveAccessDescription": "Confirm before someone you shared a bot with loses access.",
+      "autoCloseQuietChats": "Close quiet chats",
+      "autoCloseQuietChatsDescription": "Close a bot chat after a day of quiet when no item, worker, wait or automation depends on it. Never a Home Chat."
     },
     "windowMaterial": {
       "description": "What shows behind translucent terminals. Requires restart.",

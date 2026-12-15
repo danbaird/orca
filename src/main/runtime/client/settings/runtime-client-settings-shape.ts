@@ -130,6 +130,7 @@ export type RuntimeClientSettingsUpdate = Pick<
   | 'agentStatusHooksEnabled'
   | 'claudeSubagentNavigationEnabled'
   | 'botsEnabled'
+  | 'botsAutoCloseQuietChats'
   | 'defaultTuiAgent'
   | 'disabledTuiAgents'
   | 'agentDefaultArgs'

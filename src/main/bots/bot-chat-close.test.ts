@@ -2,25 +2,68 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BotChatRow } from '../../shared/bots/bot-chat-row'
 
 const DAY = 24 * 60 * 60 * 1000
+const MIN = 60 * 1000
 const NOW = 1_000 * DAY
 
 const mocks = vi.hoisted(() => ({
   rows: new Array<unknown>(),
-  closeReplacedBotChat: vi.fn(),
-  workingChats: new Array<string>()
+  /** Rows a later read sees, once set: a chat woke up after the first read. */
+  laterRows: new Array<unknown>(),
+  readCount: 0,
+  /** The chat tree: whether each listed chat is going. A chat absent here is not in the tree. */
+  tree: new Map<string, boolean>(),
+  workState: 'idle',
+  closeSession: vi.fn(),
+  dropMail: vi.fn()
 }))
 
-vi.mock('../runtime/rpc/methods/bots-chats', () => ({ readBotChats: async () => mocks.rows }))
+vi.mock('../runtime/rpc/methods/bots-chats', () => ({
+  readBotChats: async () => {
+    mocks.readCount += 1
+    return mocks.readCount > 1 && mocks.laterRows.length > 0 ? mocks.laterRows : mocks.rows
+  }
+}))
 vi.mock('./bot-chat-tree-host', () => ({
   readSharedBotChatTreeParts: async () => ({
     tree: {
-      chats: mocks.workingChats.map((chatId) => ({ chatId, live: 'idle', runningTotal: 1 }))
+      chats: [...mocks.tree].map(([chatId, going]) => ({
+        chatId,
+        live: 'idle',
+        runningTotal: going ? 1 : 0
+      }))
     }
   })
 }))
-vi.mock('./bot-chat-replacement', () => ({ closeReplacedBotChat: mocks.closeReplacedBotChat }))
+vi.mock('./bot-chat-replacement', () => ({
+  closeReplacedBotChat: async (
+    _runtime: unknown,
+    sessionId: string,
+    close: (id: string, options: Record<string, unknown>) => Promise<unknown>
+  ) => close(sessionId, {})
+}))
+vi.mock('../runtime/agent-session/lifecycle/structured-agent-session-close', () => ({
+  closeStructuredAgentSessionChild: async (
+    sessionId: string,
+    options: { admitClose?: (work: { sessionId: string; state: string }) => boolean }
+  ) => {
+    const admitted = options.admitClose?.({ sessionId, state: mocks.workState }) ?? true
+    if (admitted) {
+      mocks.closeSession(sessionId)
+    }
+    return { stopped: admitted }
+  }
+}))
+vi.mock('../runtime/rpc/methods/orchestration/messaging/bot-request-outcome', () => ({
+  dropUnreadBotRequests: mocks.dropMail
+}))
 
-const { closeBotChat, sweepQuietBotChats } = await import('./bot-chat-close')
+const {
+  closeBotChat,
+  sweepQuietBotChats,
+  sweepQuietBotChatsIfDue,
+  SWEEP_CLOSES_PER_BOT,
+  SWEEP_EVERY_MS
+} = await import('./bot-chat-close')
 
 function row(id: string, over: Partial<BotChatRow> = {}): BotChatRow {
   return {
@@ -36,13 +79,25 @@ function row(id: string, over: Partial<BotChatRow> = {}): BotChatRow {
   }
 }
 
-function runtime(openItemChats: string[], waitChats: string[] = []) {
+type Fake = { openItemChats?: string[]; waitChats?: string[]; setting?: boolean; paused?: boolean }
+
+function runtime(fake: Fake = {}) {
+  const updateAutomation = vi.fn(async () => ({}))
+  const bot = {
+    id: 'bot-1',
+    folderWorkspaceId: 'w',
+    chatSessionId: 'home',
+    shares: [],
+    paused: fake.paused === true
+  }
   // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: fake runtime with only the members the close path reads
-  return {
-    bots: { list: () => [BOT] },
+  const rt = {
+    bots: { list: () => [bot], enabled: () => true },
     requireStore: () => ({
+      getSettings: () => ({ botsAutoCloseQuietChats: fake.setting }),
       listAutomations: () =>
-        waitChats.map((chat) => ({
+        (fake.waitChats ?? []).map((chat) => ({
+          id: `auto-${chat}`,
           name: `wait in ${chat}`,
           enabled: true,
           bot: { botId: 'bot-1', runsIn: 'chat', chat: { sessionId: chat } }
@@ -50,111 +105,194 @@ function runtime(openItemChats: string[], waitChats: string[] = []) {
     }),
     botItems: {
       store: () => ({
-        list: async (q: { chatIds: string[] }) => ({
-          items: openItemChats.includes(q.chatIds[0]!) ? [{}] : []
+        list: async () => ({
+          items: (fake.openItemChats ?? []).map((chatId) => ({
+            chatId,
+            lastActivityAt: 1,
+            number: 1
+          }))
         })
       })
-    }
+    },
+    updateAutomation
   } as never
+  return { rt, updateAutomation }
 }
 
 // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: fixture bot with only the fields the close path reads
 const BOT = { id: 'bot-1', folderWorkspaceId: 'w', chatSessionId: 'home', shares: [] } as never
+const ASK = { callerSessionId: null, force: false }
 
-describe('bot chat close', () => {
-  beforeEach(() => {
-    mocks.closeReplacedBotChat.mockReset().mockResolvedValue({ stopped: true })
-    mocks.workingChats = []
+beforeEach(() => {
+  mocks.rows = []
+  mocks.laterRows = []
+  mocks.readCount = 0
+  mocks.tree = new Map()
+  mocks.workState = 'idle'
+  mocks.closeSession.mockReset()
+  mocks.dropMail.mockReset().mockResolvedValue(undefined)
+})
+
+describe('closeBotChat', () => {
+  it('refuses a Home chat, the asking chat and a closed chat, even with force', async () => {
+    mocks.rows = [
+      row('home', { home: true }),
+      row('me', { self: true }),
+      row('old', { closed: true })
+    ]
+    const { rt } = runtime()
+    for (const [id, refusal] of [
+      ['home', 'home'],
+      ['me', 'self'],
+      ['old', 'already-closed']
+    ] as const) {
+      expect(await closeBotChat(rt, BOT, id, { ...ASK, force: true })).toEqual({
+        closed: false,
+        chatId: id,
+        refusal
+      })
+    }
+    expect(mocks.closeSession).not.toHaveBeenCalled()
   })
 
-  it('refuses a Home chat, even with force', async () => {
-    mocks.rows = [row('home', { home: true })]
-    const result = await closeBotChat(runtime([]), BOT, 'home', {
-      callerSessionId: null,
-      force: true
-    })
-    expect(result).toEqual({ closed: false, chatId: 'home', refusal: 'home' })
-    expect(mocks.closeReplacedBotChat).not.toHaveBeenCalled()
-  })
-
-  it('refuses a chat linked to an open item unless forced', async () => {
+  it('refuses an open-item chat unless forced', async () => {
     mocks.rows = [row('c1')]
-    const refused = await closeBotChat(runtime(['c1']), BOT, 'c1', {
-      callerSessionId: null,
-      force: false
+    mocks.tree = new Map([['c1', false]])
+    const { rt } = runtime({ openItemChats: ['c1'] })
+    expect(await closeBotChat(rt, BOT, 'c1', ASK)).toMatchObject({ refusal: 'open-item' })
+    expect(await closeBotChat(rt, BOT, 'c1', { ...ASK, force: true })).toMatchObject({
+      closed: true
     })
-    expect(refused).toEqual({ closed: false, chatId: 'c1', refusal: 'open-item' })
-    const forced = await closeBotChat(runtime(['c1']), BOT, 'c1', {
-      callerSessionId: null,
-      force: true
-    })
-    expect(forced.closed).toBe(true)
-    expect(mocks.closeReplacedBotChat).toHaveBeenCalledTimes(1)
   })
 
-  it('refuses a chat owning an active wait, naming it, unless forced', async () => {
+  it('holds a chat missing from the tree, as a worker chat is', async () => {
+    mocks.rows = [row('worker')]
+    const { rt } = runtime()
+    expect(await closeBotChat(rt, BOT, 'worker', ASK)).toMatchObject({ refusal: 'live-worker' })
+    expect(mocks.closeSession).not.toHaveBeenCalled()
+  })
+
+  it('holds a chat whose tree entry is going', async () => {
+    mocks.rows = [row('busy')]
+    mocks.tree = new Map([['busy', true]])
+    const { rt } = runtime()
+    expect(await closeBotChat(rt, BOT, 'busy', ASK)).toMatchObject({ refusal: 'live-worker' })
+  })
+
+  it('refuses a chat with an active wait, naming it; a forced close turns it off', async () => {
     mocks.rows = [row('c3')]
-    const refused = await closeBotChat(runtime([], ['c3']), BOT, 'c3', {
-      callerSessionId: null,
-      force: false
-    })
-    expect(refused).toEqual({
+    mocks.tree = new Map([['c3', false]])
+    const { rt, updateAutomation } = runtime({ waitChats: ['c3'] })
+    expect(await closeBotChat(rt, BOT, 'c3', ASK)).toEqual({
       closed: false,
       chatId: 'c3',
       refusal: 'active-wait',
       waits: ['wait in c3']
     })
-    const forced = await closeBotChat(runtime([], ['c3']), BOT, 'c3', {
-      callerSessionId: null,
-      force: true
-    })
-    expect(forced).toMatchObject({ closed: true, cancelledWaits: ['wait in c3'] })
+    expect(updateAutomation).not.toHaveBeenCalled()
+    const forced = await closeBotChat(rt, BOT, 'c3', { ...ASK, force: true })
+    expect(forced).toMatchObject({ closed: true, disabledWaits: ['wait in c3'] })
+    expect(updateAutomation).toHaveBeenCalledWith('auto-c3', { enabled: false })
   })
 
-  it('refuses a chat with a live worker unless forced', async () => {
-    mocks.rows = [row('c4')]
-    mocks.workingChats = ['c4']
-    const refused = await closeBotChat(runtime([]), BOT, 'c4', {
-      callerSessionId: null,
-      force: false
-    })
-    expect(refused).toEqual({ closed: false, chatId: 'c4', refusal: 'live-worker' })
-  })
-
-  it('closes a chat with no open item', async () => {
-    mocks.rows = [row('c2')]
-    const result = await closeBotChat(runtime([]), BOT, 'c2', {
-      callerSessionId: null,
-      force: false
-    })
-    expect(result).toEqual({ closed: true, chatId: 'c2', title: 'c2', cancelledWaits: [] })
+  it("drops the chat's unread bot requests when it closes, and not when it stays open", async () => {
+    mocks.rows = [row('c2'), row('c5')]
+    mocks.tree = new Map([
+      ['c2', false],
+      ['c5', true]
+    ])
+    const { rt } = runtime()
+    await closeBotChat(rt, BOT, 'c5', ASK)
+    expect(mocks.dropMail).not.toHaveBeenCalled()
+    await closeBotChat(rt, BOT, 'c2', ASK)
+    expect(mocks.dropMail).toHaveBeenCalledWith(rt, 'bot-1', 'closed', 'c2')
   })
 })
 
-describe('quiet chat sweep', () => {
-  beforeEach(() => {
-    mocks.closeReplacedBotChat.mockReset().mockResolvedValue({ stopped: true })
-    mocks.workingChats = []
-  })
-
-  it('leaves open a quiet chat that owns an active wait or has a live worker', async () => {
-    mocks.rows = [row('waiting'), row('working'), row('idle')]
-    mocks.workingChats = ['working']
-    const closed = await sweepQuietBotChats(runtime([], ['waiting']), NOW)
-    expect(closed).toBe(1)
-    expect(mocks.closeReplacedBotChat.mock.calls.map((call) => call[1])).toEqual(['idle'])
-  })
-
-  it('closes only quiet, unlinked, non-Home chats', async () => {
+describe('sweepQuietBotChats', () => {
+  it('closes only quiet chats nothing hangs on, and leaves held ones open', async () => {
     mocks.rows = [
       row('quiet'),
-      row('recent', { lastActivityAt: NOW - 2 * 60 * 60 * 1000 }),
+      row('recent', { lastActivityAt: NOW - 2 * 60 * MIN }),
       row('linked'),
+      row('waiting'),
+      row('working'),
+      row('unlisted'),
       row('home', { home: true }),
       row('gone', { closed: true })
     ]
-    const closed = await sweepQuietBotChats(runtime(['linked']), NOW)
-    expect(closed).toBe(1)
-    expect(mocks.closeReplacedBotChat.mock.calls.map((call) => call[1])).toEqual(['quiet'])
+    mocks.tree = new Map([
+      ['quiet', false],
+      ['recent', false],
+      ['linked', false],
+      ['waiting', false],
+      ['working', true]
+    ])
+    const { rt } = runtime({ openItemChats: ['linked'], waitChats: ['waiting'] })
+    expect(await sweepQuietBotChats(rt, NOW)).toBe(1)
+    expect(mocks.closeSession.mock.calls).toEqual([['quiet']])
+  })
+
+  it('skips a paused bot', async () => {
+    mocks.rows = [row('quiet')]
+    mocks.tree = new Map([['quiet', false]])
+    const { rt } = runtime({ paused: true })
+    expect(await sweepQuietBotChats(rt, NOW)).toBe(0)
+  })
+
+  it('leaves a chat that woke after the first read', async () => {
+    mocks.rows = [row('woke')]
+    mocks.laterRows = [row('woke', { lastActivityAt: NOW })]
+    mocks.tree = new Map([['woke', false]])
+    const { rt } = runtime()
+    expect(await sweepQuietBotChats(rt, NOW, () => NOW)).toBe(0)
+    expect(mocks.closeSession).not.toHaveBeenCalled()
+  })
+
+  it('leaves a chat that started a turn before the close was admitted', async () => {
+    mocks.rows = [row('turn')]
+    mocks.tree = new Map([['turn', false]])
+    mocks.workState = 'busy'
+    const { rt } = runtime()
+    expect(await sweepQuietBotChats(rt, NOW)).toBe(0)
+    expect(mocks.closeSession).not.toHaveBeenCalled()
+    expect(mocks.dropMail).not.toHaveBeenCalled()
+  })
+
+  it('closes at most the per-bot cap in one sweep', async () => {
+    const ids = Array.from({ length: SWEEP_CLOSES_PER_BOT + 20 }, (_, index) => `q${index}`)
+    mocks.rows = ids.map((id) => row(id))
+    mocks.tree = new Map(ids.map((id) => [id, false]))
+    const { rt } = runtime()
+    expect(await sweepQuietBotChats(rt, NOW)).toBe(SWEEP_CLOSES_PER_BOT)
+  })
+})
+
+describe('sweepQuietBotChatsIfDue', () => {
+  function quietRuntime(setting: boolean | undefined) {
+    mocks.rows = [row('quiet')]
+    mocks.tree = new Map([['quiet', false]])
+    return runtime({ setting }).rt
+  }
+
+  it('does nothing unless the setting is true', async () => {
+    for (const setting of [undefined, false]) {
+      const rt = quietRuntime(setting)
+      await sweepQuietBotChatsIfDue(rt, NOW)
+      await sweepQuietBotChatsIfDue(rt, NOW + SWEEP_EVERY_MS)
+      expect(mocks.closeSession).not.toHaveBeenCalled()
+    }
+  })
+
+  it('waits one full interval before the first sweep, then sweeps once per interval', async () => {
+    const rt = quietRuntime(true)
+    const start = NOW + DAY
+    await sweepQuietBotChatsIfDue(rt, start)
+    await sweepQuietBotChatsIfDue(rt, start + SWEEP_EVERY_MS - 1)
+    expect(mocks.closeSession).not.toHaveBeenCalled()
+    await sweepQuietBotChatsIfDue(rt, start + SWEEP_EVERY_MS)
+    expect(mocks.closeSession).toHaveBeenCalledTimes(1)
+    await sweepQuietBotChatsIfDue(rt, start + SWEEP_EVERY_MS + 1)
+    expect(mocks.closeSession).toHaveBeenCalledTimes(1)
   })
 })

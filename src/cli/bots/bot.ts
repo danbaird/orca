@@ -157,7 +157,7 @@ export const BOT_HANDLERS: Record<string, CommandHandler> = {
       bot: string
       chatId: string
       title: string | null
-      cancelledWaits: string[]
+      disabledWaits: string[]
     }>(client, 'bots.chats.close', {
       ...callerChat(),
       ...(bot ? { bot } : {}),
@@ -165,9 +165,9 @@ export const BOT_HANDLERS: Record<string, CommandHandler> = {
       ...(flags.has('force') ? { force: true } : {})
     })
     printResult(result, json, (value) => {
-      const cancelled =
-        value.cancelledWaits.length > 0 ? ` Cancelled: ${value.cancelledWaits.join(', ')}.` : ''
-      return `Closed ${value.title ? JSON.stringify(value.title) : value.chatId} (${value.chatId}) in ${value.bot}'s chats.${cancelled}`
+      const turnedOff =
+        value.disabledWaits.length > 0 ? ` Turned off: ${value.disabledWaits.join(', ')}.` : ''
+      return `Closed ${value.title ? JSON.stringify(value.title) : value.chatId} (${value.chatId}) in ${value.bot}'s chats.${turnedOff}`
     })
   },
   'bot list': async ({ client, json }) => {
