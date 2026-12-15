@@ -21,6 +21,7 @@ import { readSharedBotChatTreeParts } from './bot-chat-tree-host'
 import type { OrcaRuntimeService } from '../runtime/orca-runtime'
 import { readBotChats } from '../runtime/rpc/methods/bots-chats'
 import { closeReplacedBotChat } from './bot-chat-replacement'
+import { deleteAutomationRecordingCancelledWait } from './bot-wait-cancel'
 
 /** Per bot per sweep: closes, and attempts (a close tried, whether or not it went through). */
 export const SWEEP_CLOSES_PER_BOT = 50
@@ -28,7 +29,7 @@ export const SWEEP_ATTEMPTS_PER_BOT = 100
 export const SWEEP_EVERY_MS = 15 * 60 * 1000
 
 type BotRef = Pick<Bot, 'id' | 'folderWorkspaceId' | 'chatSessionId' | 'shares'>
-type AutomationRef = { id: string; name: string; chatId: string }
+type AutomationRef = { id: string; name: string; chatId: string; once: boolean }
 
 /** What a bot's chats hang on, read once and shared by every chat judged against it. */
 type BotHoldReads = {
@@ -70,7 +71,14 @@ function readChatAutomations(runtime: OrcaRuntimeService, botId: string): Automa
     automation.bot?.botId === botId &&
     automation.bot.runsIn === 'chat' &&
     automation.bot.chat !== undefined
-      ? [{ id: automation.id, name: automation.name, chatId: root(automation.bot.chat.sessionId) }]
+      ? [
+          {
+            id: automation.id,
+            name: automation.name,
+            chatId: root(automation.bot.chat.sessionId),
+            once: automation.once !== undefined
+          }
+        ]
       : []
   )
 }
@@ -106,7 +114,17 @@ function holdsOf(chatId: string, reads: BotHoldReads): BotChatHolds {
 }
 
 export type BotChatCloseResult =
-  | { closed: true; chatId: string; title: string | null; disabledWaits: readonly string[] }
+  | {
+      closed: true
+      chatId: string
+      title: string | null
+      /** Once-waits deleted as cancelled. */
+      cancelledWaits: readonly string[]
+      /** Recurring automations turned off. */
+      disabledWaits: readonly string[]
+      /** Automations the close could not change; they are still on and would fail into the closed chat. */
+      failedWaits: readonly string[]
+    }
   | {
       closed: false
       chatId: string
@@ -135,15 +153,32 @@ async function closeChatNow(
   }
   // Mail it never read goes back to its senders, as for a deleted chat.
   await dropUnreadBotRequests(runtime, bot.id, 'closed', row.id)
-  // Nothing cancels a chat's automations when it closes; they would fail on their next run, so turn them off.
+  // Nothing cancels a chat's automations when it closes and they would fail on their next run: a
+  // wait is deleted as cancelled (item event and chat card written), a recurring one turned off.
+  const cancelledWaits: string[] = []
+  const disabledWaits: string[] = []
+  const failedWaits: string[] = []
   for (const wait of waits) {
-    await runtime.updateAutomation(wait.id, { enabled: false })
+    try {
+      if (wait.once) {
+        await deleteAutomationRecordingCancelledWait(runtime, wait.id, undefined)
+        cancelledWaits.push(wait.name)
+      } else {
+        await runtime.updateAutomation(wait.id, { enabled: false })
+        disabledWaits.push(wait.name)
+      }
+    } catch (error) {
+      console.warn('[bots] could not stop an automation of a closed chat', error)
+      failedWaits.push(wait.name)
+    }
   }
   return {
     closed: true,
     chatId: row.id,
     title: row.title,
-    disabledWaits: waits.map((entry) => entry.name)
+    cancelledWaits,
+    disabledWaits,
+    failedWaits
   }
 }
 
@@ -243,7 +278,7 @@ const lastSweepAt = new WeakMap<object, number>()
 export async function sweepQuietBotChatsIfDue(
   runtime: OrcaRuntimeService,
   now = Date.now(),
-  clock: () => number = () => now
+  clock: () => number = Date.now
 ): Promise<void> {
   if (
     !runtime.bots.enabled() ||

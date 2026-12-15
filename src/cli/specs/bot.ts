@@ -83,7 +83,7 @@ export const BOT_COMMAND_SPECS: CommandSpec[] = [
     positionalArgs: ['chat'],
     notes: [
       ...BOT_NOTES,
-      'Stops the chat and removes its tab; its history stays. Never closes a Home Chat or the chat running the command. Refuses a chat linked to an open item, with a live worker, or that owns an active wait or automation (those would fail once it is closed) unless --force is given; a forced close turns those automations off and prints them.',
+      'Stops the chat and removes its tab; its history stays. Never closes a Home Chat or the chat running the command. Refuses a chat linked to an open item, with a live worker, or that owns an active wait or automation (those would fail once it is closed) unless --force is given; a forced close deletes a --once wait as cancelled and turns a recurring automation off, and prints both.',
       'Orca also closes a chat quiet for over 24 hours with no open item, live worker, wait or automation; it is off unless the setting botsAutoCloseQuietChats is true (Settings › Bots).'
     ],
     examples: ['orca bot chats close chat:orca_session_id:2f9e... --bot ranger']

@@ -14,7 +14,8 @@ const mocks = vi.hoisted(() => ({
   tree: new Map<string, boolean>(),
   workState: 'idle',
   closeSession: vi.fn(),
-  dropMail: vi.fn()
+  dropMail: vi.fn(),
+  deleteWait: vi.fn()
 }))
 
 vi.mock('../runtime/rpc/methods/bots-chats', () => ({
@@ -53,6 +54,7 @@ vi.mock('../runtime/agent-session/lifecycle/structured-agent-session-close', () 
     return { stopped: admitted }
   }
 }))
+vi.mock('./bot-wait-cancel', () => ({ deleteAutomationRecordingCancelledWait: mocks.deleteWait }))
 vi.mock('../runtime/rpc/methods/orchestration/messaging/bot-request-outcome', () => ({
   dropUnreadBotRequests: mocks.dropMail
 }))
@@ -79,10 +81,18 @@ function row(id: string, over: Partial<BotChatRow> = {}): BotChatRow {
   }
 }
 
-type Fake = { openItemChats?: string[]; waitChats?: string[]; setting?: boolean; paused?: boolean }
+type Fake = {
+  openItemChats?: string[]
+  /** Chats with a --once wait aimed at them. */
+  waitChats?: string[]
+  /** Chats with a recurring automation aimed at them. */
+  recurringChats?: string[]
+  setting?: boolean
+  paused?: boolean
+}
 
 function runtime(fake: Fake = {}) {
-  const updateAutomation = vi.fn(async () => ({}))
+  const updateAutomation = vi.fn(async (..._args: unknown[]) => ({}))
   const bot = {
     id: 'bot-1',
     folderWorkspaceId: 'w',
@@ -96,11 +106,15 @@ function runtime(fake: Fake = {}) {
     requireStore: () => ({
       getSettings: () => ({ botsAutoCloseQuietChats: fake.setting }),
       listAutomations: () =>
-        (fake.waitChats ?? []).map((chat) => ({
-          id: `auto-${chat}`,
-          name: `wait in ${chat}`,
+        [
+          ...(fake.waitChats ?? []).map((chat) => ({ chat, id: `auto-${chat}`, once: {} })),
+          ...(fake.recurringChats ?? []).map((chat) => ({ chat, id: `rec-${chat}` }))
+        ].map(({ chat, id, ...rest }) => ({
+          id,
+          name: `${id} in ${chat}`,
           enabled: true,
-          bot: { botId: 'bot-1', runsIn: 'chat', chat: { sessionId: chat } }
+          bot: { botId: 'bot-1', runsIn: 'chat', chat: { sessionId: chat } },
+          ...rest
         }))
     }),
     botItems: {
@@ -131,6 +145,7 @@ beforeEach(() => {
   mocks.workState = 'idle'
   mocks.closeSession.mockReset()
   mocks.dropMail.mockReset().mockResolvedValue(undefined)
+  mocks.deleteWait.mockReset().mockResolvedValue({ removed: true, id: '' })
 })
 
 describe('closeBotChat', () => {
@@ -179,7 +194,7 @@ describe('closeBotChat', () => {
     expect(await closeBotChat(rt, BOT, 'busy', ASK)).toMatchObject({ refusal: 'live-worker' })
   })
 
-  it('refuses a chat with an active wait, naming it; a forced close turns it off', async () => {
+  it('refuses a chat with an active wait, naming it', async () => {
     mocks.rows = [row('c3')]
     mocks.tree = new Map([['c3', false]])
     const { rt, updateAutomation } = runtime({ waitChats: ['c3'] })
@@ -187,12 +202,43 @@ describe('closeBotChat', () => {
       closed: false,
       chatId: 'c3',
       refusal: 'active-wait',
-      waits: ['wait in c3']
+      waits: ['auto-c3 in c3']
     })
+    expect(mocks.deleteWait).not.toHaveBeenCalled()
     expect(updateAutomation).not.toHaveBeenCalled()
+  })
+
+  it('a forced close deletes a once-wait as cancelled and turns a recurring automation off', async () => {
+    mocks.rows = [row('c3')]
+    mocks.tree = new Map([['c3', false]])
+    const { rt, updateAutomation } = runtime({ waitChats: ['c3'], recurringChats: ['c3'] })
     const forced = await closeBotChat(rt, BOT, 'c3', { ...ASK, force: true })
-    expect(forced).toMatchObject({ closed: true, disabledWaits: ['wait in c3'] })
-    expect(updateAutomation).toHaveBeenCalledWith('auto-c3', { enabled: false })
+    expect(forced).toMatchObject({
+      closed: true,
+      cancelledWaits: ['auto-c3 in c3'],
+      disabledWaits: ['rec-c3 in c3'],
+      failedWaits: []
+    })
+    expect(mocks.deleteWait).toHaveBeenCalledWith(rt, 'auto-c3', undefined)
+    expect(updateAutomation).toHaveBeenCalledTimes(1)
+    expect(updateAutomation).toHaveBeenCalledWith('rec-c3', { enabled: false })
+  })
+
+  it('a failure stopping an automation leaves the close a success and lists what failed', async () => {
+    mocks.rows = [row('c3')]
+    mocks.tree = new Map([['c3', false]])
+    mocks.deleteWait.mockRejectedValue(new Error('delete failed'))
+    const { rt, updateAutomation } = runtime({ waitChats: ['c3'], recurringChats: ['c3'] })
+    updateAutomation.mockRejectedValue(new Error('update failed'))
+    const forced = await closeBotChat(rt, BOT, 'c3', { ...ASK, force: true })
+    expect(forced).toMatchObject({
+      closed: true,
+      cancelledWaits: [],
+      disabledWaits: [],
+      failedWaits: ['auto-c3 in c3', 'rec-c3 in c3']
+    })
+    expect(mocks.closeSession).toHaveBeenCalledWith('c3')
+    expect(mocks.dropMail).toHaveBeenCalledWith(rt, 'bot-1', 'closed', 'c3')
   })
 
   it("drops the chat's unread bot requests when it closes, and not when it stays open", async () => {

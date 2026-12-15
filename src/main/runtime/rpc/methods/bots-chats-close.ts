@@ -31,7 +31,14 @@ export const BOT_CHATS_CLOSE_METHOD = defineMethod({
         botChatCloseRefusalText(bot.name, chatId, result.refusal, result.waits ?? [])
       )
     }
-    return { bot: bot.name, chatId, title: result.title, disabledWaits: result.disabledWaits }
+    return {
+      bot: bot.name,
+      chatId,
+      title: result.title,
+      cancelledWaits: result.cancelledWaits,
+      disabledWaits: result.disabledWaits,
+      failedWaits: result.failedWaits
+    }
   }
 })
 
